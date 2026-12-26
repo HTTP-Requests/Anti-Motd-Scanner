@@ -2,238 +2,187 @@ package xyz.akjr.antiMotdScanner;
 
 import com.comphenix.protocol.PacketType;
 import com.comphenix.protocol.ProtocolLibrary;
-import com.comphenix.protocol.ProtocolManager;
 import com.comphenix.protocol.events.ListenerPriority;
 import com.comphenix.protocol.events.PacketAdapter;
-import com.comphenix.protocol.events.PacketContainer;
 import com.comphenix.protocol.events.PacketEvent;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.event.player.PlayerLoginEvent;
-import java.io.*;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.server.ServerListPingEvent;
+import org.bukkit.scheduler.BukkitTask;
+import java.io.File;
+import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.util.HashSet;
-import java.util.Objects;
-import java.util.Set;
+import java.nio.file.StandardOpenOption;
 import java.util.logging.Level;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 public class Network implements Listener {
 
-    private final Config configManager;
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private final Config config;
     private final AntiMotdScanner plugin;
-    private ProtocolManager protocolManager;
-    private Set<String> cachedIPs;
-    private File ipCacheFile;
+    private final File dir;
+    private long loadedModified = -1;
+    private long loadedLength = -1;
+    private final File cacheFile;
+    private final Map<UUID, BukkitTask> pending = new HashMap<>();
+    private final Set<String> cachedIPs = new HashSet<>();
 
-    public Network(Config configManager, AntiMotdScanner plugin) {
-        this.configManager = configManager;
+    public Network(Config config, AntiMotdScanner plugin) {
+        this.config = config;
         this.plugin = plugin;
-        this.ipCacheFile = new File(plugin.getDataFolder(), "/ip-data/ipcache.txt");
-        this.protocolManager = ProtocolLibrary.getProtocolManager();
-        this.cachedIPs = new HashSet<>();
-        initialize();
+        this.dir = new File(plugin.getDataFolder(), "ip-data");
+        this.cacheFile = new File(dir, "ipcache.txt");
+        dropUnknownStatusPackets();
     }
 
-    private void initialize() {
-        loadCachedIPs();
-        blockStatusRequests();
-        plugin.getLogger().info("ServerListPing initialized - Only cached player IPs can ping server");
-    }
-
-    private void loadCachedIPs() {
-        cachedIPs.clear();
-
-        if (!ipCacheFile.exists()) {
-            plugin.getLogger().info("IP cache file doesn't exist yet - will be created when players join");
-            return;
-        }
-
-        try {
-            cachedIPs.addAll(Files.readAllLines(ipCacheFile.toPath()));
-            cachedIPs.removeIf(ip -> ip.trim().isEmpty());
-        } catch (IOException e) {
-            plugin.getLogger().log(Level.SEVERE, "Could not load /ip-data/ipcache.txt", e);
-        }
-    }
-
-    @EventHandler
-    public void onPlayerLogin(PlayerLoginEvent event) {
-        boolean logIpsToFile = this.configManager.getConfig().getBoolean("log-join-ips", false);
-        if (logIpsToFile) {
-            Player player = event.getPlayer();
-            try {
-                File logFile = new File(plugin.getDataFolder(), "/ip-data/ip-join-logs.txt");
-                if (!logFile.exists()) {
-                    logFile.createNewFile();
-                }
-                FileWriter fw = new FileWriter(logFile, true);
-                BufferedWriter bw = new BufferedWriter(fw);
-                PrintWriter out = new PrintWriter(bw);
-                String timestamp = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date());
-                out.println("[" + timestamp + "] - " + player.getName() + " - " + player.getUniqueId() + " - [" + event.getAddress().getHostAddress() + "]");
-                out.close();
-            } catch (IOException e) {
-                e.printStackTrace();
-            }
-        }
-    }
-
-    private void blockStatusRequests() {
-        // block STATUS requests only nextState = 1
-        // allow LOGIN nextState = 2
-        protocolManager.addPacketListener(new PacketAdapter(plugin,
+    // For modern list pings: eats the packet for lunch so the scanner gets silence and times out (they assume no server is on that ip/port)
+    private void dropUnknownStatusPackets() {
+        ProtocolLibrary.getProtocolManager().addPacketListener(new PacketAdapter(plugin,
                 ListenerPriority.HIGHEST,
-                PacketType.Handshake.Client.SET_PROTOCOL) {
-
-            @Override
-            public void onPacketReceiving(PacketEvent event) {
-
-                //#################
-                //NOTICE: I don't think PingPacket and ServerListPing are used in server pings.
-                // Looks like StatusRequest is ever used, i will look into this. As long as it works.
-                //#################
-
-                if (event.isCancelled()) return;
-                boolean logMotds = configManager.getConfig().getBoolean("log-all-motd-pings", true);
-                boolean smartDisable = configManager.getConfig().getBoolean("block-unknown-pings", true);
-                String clientIP = getClientIP(event);
-                if (logMotds) {
-                    logMotdPing(clientIP);
-                }
-                if (!smartDisable) return;
-                try {
-                    PacketContainer packet = event.getPacket();
-                    int nextState = packet.getIntegers().read(1);
-
-                    if (nextState == 1) { // server list ping
-                        reloadCachedIPs();
-                        if (!isCachedIP(clientIP)) {
-                            event.setCancelled(true);
-                            log("Blocked ServerListPing from " + clientIP);
-                        }
-                    }
-
-                } catch (Exception ex) {
-                    plugin.getLogger().log(Level.WARNING, "Error processing packet", ex);
-                }
-            }
-        });
-
-        // Block the status start packet (secondary protection)
-        protocolManager.addPacketListener(new PacketAdapter(plugin,
-                ListenerPriority.HIGHEST,
-                PacketType.Status.Client.START) {
-
-            @Override
-            public void onPacketReceiving(PacketEvent event) {
-                boolean smartDisable = configManager.getConfig().getBoolean("block-unknown-pings", true);
-                if (!smartDisable) return;
-                reloadCachedIPs();
-                String clientIP = getClientIP(event);
-                if (!isCachedIP(clientIP)) {
-                    event.setCancelled(true);
-                    log("Blocked StatusRequest from " + clientIP);
-                }
-            }
-        });
-
-        // Block ping packets (final protection)
-        protocolManager.addPacketListener(new PacketAdapter(plugin,
-                ListenerPriority.HIGHEST,
+                PacketType.Status.Client.START,
                 PacketType.Status.Client.PING) {
-
             @Override
             public void onPacketReceiving(PacketEvent event) {
-                boolean smartDisable = configManager.getConfig().getBoolean("block-unknown-pings", true);
-                if (!smartDisable) return;
-                reloadCachedIPs();
-                String clientIP = getClientIP(event);
-                if (!isCachedIP(clientIP)) {
-                    event.setCancelled(true);
-                    log("Blocked PingPacket from " + clientIP);
-                }
+                if (!flag("block-unknown-pings", true)) return;
+
+                InetSocketAddress address = event.getPlayer().getAddress();
+                String ip = address == null ? "unknown" : address.getAddress().getHostAddress();
+                if (isKnown(ip)) return;
+
+                event.setCancelled(true);
+
+                if (event.getPacketType() != PacketType.Status.Client.START) return;
+                if (flag("log-all-motd-pings", true)) write("motd-ping-logs.txt", "IP: " + ip);
+                if (flag("log-blocked-motd-pings", true)) write("blocked-motd-logs.txt", "- Blocked ping from " + ip);
             }
         });
     }
 
-    private String getClientIP(PacketEvent event) {
-        try {
-            if (event.getPlayer() != null && event.getPlayer().getAddress() != null) {
-                return ((InetSocketAddress) event.getPlayer().getAddress()).getAddress().getHostAddress();
-            }
-        } catch (Exception e) {}
-        return "0.0.0.0";
+    //Sorry legacy pings, you get nothing.
+    // Ill add a legacy blocker, im assuming scanners don't use 1.7 to ping however i may be wrong.
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onPing(ServerListPingEvent event) {
+        String ip = event.getAddress().getHostAddress();
+
+        if (flag("log-all-motd-pings", true)) write("motd-ping-logs.txt", "IP: " + ip);
+
+        if (flag("block-unknown-pings", true) && !isKnown(ip)) {
+            event.setMotd("");
+            event.setMaxPlayers(0);
+            if (flag("log-blocked-motd-pings", true)) write("blocked-motd-logs.txt", "- Blanked legacy ping from " + ip);
+        }
     }
 
-    private boolean isCachedIP(String ip) {
+
+    // runs before the ban whitelist and server-full checks
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPreLogin(AsyncPlayerPreLoginEvent event) {
+        if (flag("accept-failed-joins", false)) add(event.getAddress().getHostAddress());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onJoin(PlayerJoinEvent event) {
+        Player player = event.getPlayer();
+        InetSocketAddress address = player.getAddress();
+        if (address == null) return;
+        String ip = address.getAddress().getHostAddress();
+
+        if (flag("log-join-ips", true)) {
+            write("ip-join-logs.txt", "- " + player.getName() + " - " + player.getUniqueId() + " - [" + ip + "]");
+        }
+
+        // Save the IP only if their still in after the delay
+        UUID id = player.getUniqueId();
+        long stayTicks = Math.max(0, config.getConfig().getInt("join-stay-seconds", 5)) * 20L;
+        pending.put(id, plugin.getServer().getScheduler().runTaskLater(plugin, () -> {
+            pending.remove(id);
+            add(ip);
+        }, stayTicks));
+    }
+
+    // Also fires for kicks, how sad poor kicked players
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        BukkitTask task = pending.remove(event.getPlayer().getUniqueId());
+        if (task != null) task.cancel();
+    }
+
+    // ################# CACHE ################
+    private synchronized boolean isKnown(String ip) {
+        refresh();
         return cachedIPs.contains(ip);
     }
 
-    public void reloadCachedIPs() {
-        loadCachedIPs();
-    }
-
-    private void log(String message) {
+    private synchronized void add(String ip) {
+        if (!flag("enable-ipcache", true)) return;
+        refresh();
+        if (!cachedIPs.add(ip)) return;
         try {
-            File logFile = new File(plugin.getDataFolder(), "/ip-data/blocked-motd-logs.txt");
-            if (!logFile.exists()) {
-                logFile.createNewFile();
-            }
-
-            FileWriter fw = new FileWriter(logFile, true);
-            BufferedWriter bw = new BufferedWriter(fw);
-            PrintWriter out = new PrintWriter(bw);
-
-            String timestamp = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date());
-
-            out.println("[" + timestamp + "] - " + message);
-            out.close();
+            String existing = cacheFile.exists() ? Files.readString(cacheFile.toPath()) : "";
+            String separator = existing.isEmpty() || existing.endsWith("\n") ? "" : "\n";
+            Files.writeString(cacheFile.toPath(), separator + ip + "\n",
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         } catch (IOException e) {
-            e.printStackTrace();
+            plugin.getLogger().log(Level.SEVERE, "Could not save to ipcache.txt", e);
         }
     }
 
-    private void logMotdPing(String ip) {
+    public synchronized boolean purge() {
         try {
-            File logFile = new File(plugin.getDataFolder(), "/ip-data/motd-ping-logs.txt");
-            if (!logFile.exists()) {
-                logFile.createNewFile();
-            }
-            FileWriter fw = new FileWriter(logFile, true);
-            BufferedWriter bw = new BufferedWriter(fw);
-            PrintWriter out = new PrintWriter(bw);
-            String timestamp = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new java.util.Date());
-            out.println("[" + timestamp + "] IP: " + ip);
-            out.close();
-        } catch (IOException e) {e.printStackTrace();}
+            Files.writeString(cacheFile.toPath(), "");
+            cachedIPs.clear();
+            return true;
+        } catch (IOException e) {
+            plugin.getLogger().log(Level.SEVERE, "Could not purge ipcache.txt", e);
+            return false;
+        }
     }
 
-
-    // ################# PLAYER #################
-    @EventHandler
-    public void onPlayerJoin(PlayerJoinEvent event) {
-        boolean cacheOn = this.configManager.getConfig().getBoolean("enable-ipcache", true);
-        if (cacheOn) {
-            String filePath = "/ip-data/ipcache.txt";
-            String playerIP = Objects.requireNonNull(event.getPlayer().getAddress()).getAddress().getHostAddress();
-            try {
-                File file = new File(plugin.getDataFolder(), filePath);
-                if (!file.exists()) {
-                    file.createNewFile();
+    // reads the file only when it has changed, so manual edits still apply
+    private void refresh() {
+        long modified = cacheFile.lastModified();
+        long length = cacheFile.length();
+        if (modified == loadedModified && length == loadedLength) return;
+        try {
+            cachedIPs.clear();
+            if (cacheFile.exists()) {
+                for (String line : Files.readAllLines(cacheFile.toPath())) {
+                    if (!line.isBlank()) cachedIPs.add(line.trim());
                 }
-                Set<String> existingLines = new HashSet<>(Files.readAllLines(file.toPath()));
-                if (!existingLines.contains(playerIP)) {
-                    try (BufferedWriter writer = new BufferedWriter(new FileWriter(file, true))) {
-                        writer.write(playerIP);
-                        writer.newLine();
-                    }
-                }
-            } catch (IOException e) {
-                e.printStackTrace();
             }
+            loadedModified = modified;
+            loadedLength = length;
+        } catch (IOException e) {
+            plugin.getLogger().log(Level.SEVERE, "Could not load ipcache.txt", e);
+        }
+    }
+
+    // ################# HELPERS ################
+    private boolean flag(String key, boolean fallback) {
+        return config.getConfig().getBoolean(key, fallback);
+    }
+
+    private synchronized void write(String file, String message) {
+        String line = "[" + LocalDateTime.now().format(TIME) + "] " + message + "\n";
+        try {
+            Files.writeString(new File(dir, file).toPath(), line, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            plugin.getLogger().log(Level.WARNING, "Could not write " + file, e);
         }
     }
 }

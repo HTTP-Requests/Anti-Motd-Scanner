@@ -19,7 +19,7 @@ repositories {
 }
 
 dependencies {
-    compileOnly("org.spigotmc:spigot-api:1.21-R0.1-SNAPSHOT")
+    compileOnly("org.spigotmc:spigot-api:26.4.1-R0.1-SNAPSHOT")
     compileOnly 'net.dmulloy2:ProtocolLib:5.4.0'
 }
 

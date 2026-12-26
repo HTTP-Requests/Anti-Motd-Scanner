@@ -13,3 +13,21 @@ commands:
   ams-purge-cache:
     description: 'Purge ipcache.txt'
     usage: '/ams-purge-cache'
+
+permissions:
+  ams.info:
+    description: Use /ams
+    default: op
+  ams.reload:
+    description: Use /ams-reload
+    default: op
+  ams.purge:
+    description: Use /ams-purge-cache
+    default: op
+  ams.*:
+    description: All AMS commands
+    default: op
+    children:
+      ams.info: true
+      ams.reload: true
+      ams.purge: true

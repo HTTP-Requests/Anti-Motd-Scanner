@@ -17,3 +17,11 @@ log-blocked-motd-pings: true
 
 # Logs all IP join logs to ip-join-logs.txt
 log-join-ips: true
+
+# false: save an IP only after the player loads in and stays for 5 seconds.
+# true: also save IPs of login attempts that get rejected (whitelist, ban, full server etc).
+accept-failed-joins: false
+
+# How long a player must be logged in to count as a join and put their ip to ipcache.txt
+# This only works if accept-failed-joins is false
+join-stay-seconds: 5
